@@ -1,4 +1,4 @@
-"""python3 -m unittest -v
+""".venv/bin/python -m unittest -v
 인터넷 연결이 없으면 Live 시험은 건너뜁니다 (GONGSIGA_OFFLINE=1)."""
 import os
 import unittest
@@ -32,11 +32,21 @@ class Offline(unittest.TestCase):
 
 @unittest.skipIf(os.environ.get("GONGSIGA_OFFLINE"), "오프라인")
 class Live(unittest.TestCase):
-    def test_fetch_known_parcel(self):
-        rows = g.fetch_prices("41450", "10800", "0", 469, 8)
-        by_year = {r["base_year"].strip(): r for r in rows}
-        self.assertEqual(by_year["2026"]["gakuka_w"], "3,863,000")
-        self.assertEqual(by_year["2026"]["notice_ymd"], "20260123")
+    """실제 사이트에서 조회하고 [인쇄] 창을 PDF로 저장한다 (설치된 Chrome 필요)."""
+
+    def test_print_known_parcel(self):
+        import tempfile
+        from pathlib import Path
+        p = g.parcel_from_bjd("4145010800", "469-8")
+        with tempfile.TemporaryDirectory() as d:
+            pdf = Path(d) / "t.pdf"
+            got = g.print_from_site(g.site_codes(p), p, pdf, show=False, header_footer=True)
+            self.assertTrue(pdf.exists() and pdf.stat().st_size > 10000)
+        self.assertEqual(got["area"], "경기도 하남시 덕풍동 469-8")
+        self.assertEqual(len(got["rows"]), got["total"])
+        y2026 = [r for r in got["rows"] if r[0] == "2026"][0]
+        self.assertEqual(y2026[3], "3,863,000 원/㎡")
+        self.assertEqual(y2026[5], "20260123")
 
 
 if __name__ == "__main__":

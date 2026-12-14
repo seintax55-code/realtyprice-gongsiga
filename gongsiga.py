@@ -1,32 +1,30 @@
 #!/usr/bin/env python3
-"""부동산공시가격알리미(www.realtyprice.kr) 개별공시지가 열람 결과를 PDF로 저장한다.
+"""부동산공시가격알리미(www.realtyprice.kr) 개별공시지가 열람 화면에서 [인쇄]를 눌러 뜨는 창을 그대로 PDF로 저장한다.
+
+사이트를 실제 브라우저(설치된 Chrome, 화면 없이)로 열고, 시도·시군구·읍면동·지번을 넣어 조회한 뒤
+[인쇄] 버튼을 눌러 뜨는 인쇄 창을 PDF로 저장한다. 인쇄 대화상자만 건너뛴다.
 
 사용법
-    python3 gongsiga.py "경기도 하남시 덕풍동 469-8"
-    python3 gongsiga.py "하남시 덕풍동 469-8" --out "~/결과"
-    python3 gongsiga.py --bjd 4145010800 --jibun 469-8        # 주소 검색 없이 법정동코드로
-    python3 gongsiga.py "덕풍동 469" --pick 2                  # 주소 후보가 여러 개일 때
+    .venv/bin/python gongsiga.py "경기도 하남시 덕풍동 469-8"
+    .venv/bin/python gongsiga.py "경기도 하남시 대성로 313-1" --out ~/결과
+    .venv/bin/python gongsiga.py --bjd 4145010800 --jibun 469-8     # 주소 검색 없이 법정동코드로
+    .venv/bin/python gongsiga.py "덕풍동 469" --pick 2               # 주소 후보가 여러 개일 때
+    .venv/bin/python gongsiga.py "…" --show                          # 브라우저 창을 띄워 과정 보기
 
 주소 → 법정동코드 변환은 행정안전부 도로명주소 API(business.juso.go.kr)를 쓴다.
 인증키는 저장소에 넣지 않는다. 환경변수 JUSO_API_KEY, 또는 .env 파일에서 읽는다
 (GONGSIGA_ENV_FILE, ~/.secrets/gongsiga/.env, ~/.secrets/건물기준시가/.env 순서).
 
 종료코드: 0 저장 완료, 1 오류, 2 주소 후보가 여러 개(--pick 필요), 3 조회 결과 없음.
-
-이 PDF는 열람 화면을 옮긴 것이다. 공적 증명이 필요하면 정부24 개별공시지가 확인서를 발급받는다.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
-import html
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -35,7 +33,6 @@ from pathlib import Path
 
 SITE = "https://www.realtyprice.kr"
 SEARCH_PAGE = SITE + "/notice/gsindividual/search.htm"
-PRICE_API = SITE + "/notice/search/gsiSearchListApi.search"
 BJD_API = SITE + "/notice/bjd/searchBjdApi.bjd"
 JUSO_URL = "https://business.juso.go.kr/addrlink/addrLinkApi.do"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
@@ -54,13 +51,8 @@ SIDO_SHORT = {
     "50": "제주",
 }
 
-CHROME_CANDIDATES = [
-    os.environ.get("CHROME_PATH", ""),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "google-chrome", "chromium", "chromium-browser", "msedge",
-]
+# 브라우저: 기본은 설치된 Google Chrome. GONGSIGA_BROWSER=msedge 또는 chromium(playwright install chromium 필요)
+BROWSER_CHANNEL = os.environ.get("GONGSIGA_BROWSER", "chrome")
 
 
 class GongsigaError(RuntimeError):
@@ -196,108 +188,108 @@ def parcel_from_bjd(bjd: str, jibun: str) -> dict:
     return {"bjd": bjd, "san": san, "bun": bun, "ji": ji, "sido": "", "sgg": "", "emd": "", "road": "", "note": ""}
 
 
-# ---------------- 2. 공시가격알리미 조회 ----------------
+# ---------------- 2. 사이트 지역코드 ----------------
 
 def bjd_list(gubun: str, sido: str = "", sgg: str = "") -> list[dict]:
     j = http_json(BJD_API, {"gbn": "1", "gubun": gubun, "sido": sido, "sgg": sgg}, referer=SEARCH_PAGE)
     return (j.get("model") or {}).get("list") or []
 
 
-def fetch_prices(reg: str, eub: str, san: str, bun: int, ji: int) -> list[dict]:
-    params = {"page_no": 1, "gbn": "1", "year": "", "reg": reg, "eub": eub,
-              "san": "2" if san == "1" else "1",          # 사이트 구분: 1 일반, 2 산
-              "bun1": f"{bun:04d}", "bun2": f"{ji:04d}",
-              "road_code": "", "p_initialword": "", "build_bun1": "", "build_bun2": "", "tabGbn": "Text"}
-    rows, page = [], 1
-    while True:
-        params["page_no"] = page
-        model = http_json(PRICE_API, params, referer=SEARCH_PAGE).get("model") or {}
-        got = model.get("list") or []
-        rows.extend(got)
-        total = int(model.get("totalCnt") or 0)
-        if not got or len(rows) >= total or page >= 20:
-            break
-        page += 1
-    return rows
-
-
-def site_codes(p: dict) -> tuple[str, str]:
-    """법정동코드를 사이트 지역코드로 쓴다. 코드가 사이트와 다르면(행정구역 개편 등) 이름으로 다시 찾는다."""
+def site_codes(p: dict) -> tuple[str, str, str]:
+    """사이트 선택상자에 넣을 (시도, 시군구, 읍면동) 코드. 법정동코드를 먼저 쓰고,
+    사이트 코드와 다르면(행정구역 개편 등) 이름으로 다시 찾는다."""
     reg, eub = p["bjd"][:5], p["bjd"][5:]
-    sido_code = reg[:2]
-    if any(e["code"] == eub for e in bjd_list("eub", sido_code, reg)):
-        return reg, eub
+    sido = reg[:2]
+    if any(g["code"] == reg for g in bjd_list("sgg", sido)) and any(e["code"] == eub for e in bjd_list("eub", sido, reg)):
+        return sido, reg, eub
     if not p.get("sgg"):
-        raise GongsigaError(f"공시가격알리미에 법정동코드 {p['bjd']}가 없습니다.")
+        raise GongsigaError(f"공시가격알리미 지역 목록에 법정동코드 {p['bjd']}가 없습니다. 주소로 다시 조회해 보세요.")
     # 사이트는 '고양시 덕양구'를 '고양덕양구'로 적는다
     w = p["sgg"].split()
     sgg_key = re.sub(r"시$", "", w[0]) + w[1] if len(w) == 2 else p["sgg"]
     emd = p["emd"].split()[0]
     for s in bjd_list(""):
-        if s["name"] != p["sido"]:
-            continue
         for g in bjd_list("sgg", s["code"]):
             if g["name"] in (p["sgg"], p["sgg"].replace(" ", ""), sgg_key):
                 for e in bjd_list("eub", s["code"], g["code"]):
                     if e["name"] == emd:
-                        return g["code"], e["code"]
+                        return s["code"], g["code"], e["code"]
     raise GongsigaError(f"공시가격알리미 지역 목록에서 '{p['sido']} {p['sgg']} {emd}'를 찾지 못했습니다.")
 
 
-# ---------------- 3. PDF ----------------
+# ---------------- 3. 사이트에서 조회 → [인쇄] 창 → PDF ----------------
 
-PRINT_CSS = """
-@page { size: A4; margin: 15mm 12mm; }
-body { font-family: 'Apple SD Gothic Neo', 'Malgun Gothic', Dotum, sans-serif; color:#424242; }
-h1 { font-size:18px; margin:0 0 6px; }
-.meta { font-size:11px; color:#666; margin:0 0 12px; line-height:1.6; }
-ul.area { list-style:none; margin:0; padding:0 0 8px; overflow:hidden; font-size:12px; }
-ul.area li { float:left; padding:0 20px 6px 0; }
-table { clear:both; width:100%; text-align:center; border-spacing:0; border-collapse:collapse; font-size:12px; }
-thead tr th { background:#f1f4f8; font-weight:bold; }
-td, th { border:1px solid #777; padding:3px 2px; line-height:18px; }
-tr { page-break-inside: avoid; }
-.foot { font-size:10px; color:#888; margin-top:10px; }
-"""
+# 크롬에서 인쇄할 때 기본으로 붙는 머리글(날짜·제목)과 바닥글(쪽 번호)
+HEADER = ('<div style="font-size:8px;width:100%;padding:0 10mm;display:flex;justify-content:space-between;">'
+          '<span class="date"></span><span class="title"></span><span></span></div>')
+FOOTER = ('<div style="font-size:8px;width:100%;padding:0 10mm;text-align:right;">'
+          '<span class="pageNumber"></span>/<span class="totalPages"></span></div>')
 
-
-def build_html(rows: list[dict], area: str, p: dict, fetched_at: str) -> str:
-    e = html.escape
-    body = "".join(
-        "<tr>" + "".join(f"<td>{e(str(v))}</td>" for v in (
-            r.get("base_year", ""), r.get("addr", ""), r.get("jibun", ""),
-            f"{r.get('gakuka_w', '')} 원/㎡", r.get("base_md", ""), r.get("notice_ymd", ""),
-            r.get("etc_cntn") or "")) + "</tr>"
-        for r in rows)
-    road = f"도로명주소: {e(p['road'])}<br>" if p.get("road") else ""
-    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
-<title>개별공시지가 열람 - {e(area)}</title><style>{PRINT_CSS}</style></head><body>
-<h1>개별공시지가 열람</h1>
-<p class="meta">{road}법정동코드: {e(p['bjd'])}<br>
-출처: 부동산공시가격알리미 ({SEARCH_PAGE})<br>조회일시: {e(fetched_at)}</p>
-<ul class="area"><li>개별공시지가</li><li>총 : {len(rows)}개</li><li>열람지역 : {e(area)}</li></ul>
-<table><colgroup><col width="85"><col><col width="110"><col width="120"><col width="60"><col width="80"><col width="70"></colgroup>
-<thead><tr><th colspan="3">신청대상 토지</th><th colspan="4">확인내용</th></tr>
-<tr><th>가격기준년도</th><th>토지소재지</th><th>지번</th><th>개별공시지가</th><th>기준일자</th><th>공시일자</th><th>비고</th></tr></thead>
-<tbody>{body}</tbody></table>
-<p class="foot">부동산공시가격알리미 열람 화면을 옮긴 자료이며 공적 증명서가 아닙니다.</p>
-</body></html>"""
+# 사이트의 pagePrint()는 새 창에 표를 쓰고 window.print()를 부른다. 인쇄 대화상자만 막는다.
+NO_PRINT_DIALOG = """() => {
+  if (window.__gsHooked) return; window.__gsHooked = true;
+  const open0 = window.open;
+  window.open = function () { const w = open0.apply(this, arguments); try { w.print = function () {}; } catch (e) {} return w; };
+}"""
 
 
-def find_chrome() -> str:
-    for c in CHROME_CANDIDATES:
-        if c and (Path(c).exists() or shutil.which(c)):
-            return c if Path(c).exists() else shutil.which(c)
-    raise GongsigaError("PDF를 만들 Chrome/Edge를 찾지 못했습니다. CHROME_PATH 환경변수로 경로를 알려 주세요.")
+def print_from_site(codes: tuple[str, str, str], p: dict, pdf_path: Path, show: bool, header_footer: bool) -> dict:
+    try:
+        from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+    except ImportError:
+        raise GongsigaError("playwright가 없습니다. 저장소 폴더에서 다음을 실행하세요: "
+                            "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt")
+    sido, reg, eub = codes
+    alerts = []
+    with sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(channel=BROWSER_CHANNEL, headless=not show)
+        except Exception as e:
+            raise GongsigaError(f"브라우저({BROWSER_CHANNEL})를 열지 못했습니다: {str(e).splitlines()[0]}")
+        try:
+            ctx = browser.new_context(locale="ko-KR", user_agent=UA)
+            ctx.set_default_timeout(30000)
+            page = ctx.new_page()
+            page.on("dialog", lambda d: (alerts.append(d.message), d.accept()))
+            page.goto(SEARCH_PAGE, wait_until="domcontentloaded")
+            # 접속자가 많으면 대기 화면(넷퍼넬)을 거친다. 조회 화면이 나올 때까지 기다린다.
+            page.wait_for_selector(f"#sido_list option[value='{sido}']", state="attached", timeout=120000)
+            f = "#bjdForm "
+            page.select_option(f + "#sido_list", sido)
+            page.wait_for_selector(f"#sgg_list option[value='{reg}']", state="attached")
+            page.select_option(f + "#sgg_list", reg)
+            page.wait_for_selector(f"#eub_list option[value='{eub}']", state="attached")
+            page.select_option(f + "#eub_list", eub)
+            page.select_option(f + "select[name=san]", "2" if p["san"] == "1" else "1")   # 사이트: 1 일반, 2 산
+            page.fill(f + "input[name=bun1]", str(p["bun"]))
+            page.fill(f + "input[name=bun2]", str(p["ji"]) if p["ji"] else "")
+            page.click("input[type=image][onclick*='goPage(1)']")
+            try:
+                page.wait_for_function(r"""() => { const t = document.querySelector('#listTitle');
+                    return t && /총 :\s*\d+/.test(t.innerText) && document.querySelector('#dataList tr'); }""")
+            except PWTimeout:
+                raise GongsigaError("조회 결과가 오지 않았습니다." + (f" 사이트 알림: {alerts[-1]}" if alerts else ""))
+            title = page.inner_text("#listTitle")
+            total = int(re.search(r"총 :\s*(\d+)", title).group(1))
+            area = (re.search(r"열람지역 :[ \t]*([^\n]*)", title) or [None, ""])[1].strip()
+            if total == 0:
+                return {"total": 0, "area": area, "rows": []}
 
-
-def html_to_pdf(html_path: Path, pdf_path: Path) -> None:
-    with tempfile.TemporaryDirectory() as prof:
-        cmd = [find_chrome(), "--headless", "--disable-gpu", "--no-pdf-header-footer",
-               f"--user-data-dir={prof}", f"--print-to-pdf={pdf_path}", html_path.resolve().as_uri()]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    if not pdf_path.exists() or pdf_path.stat().st_size == 0:
-        raise GongsigaError(f"PDF 만들기 실패: {r.stderr.strip()[:300]}")
+            page.evaluate(NO_PRINT_DIALOG)
+            with ctx.expect_page() as pop_info:
+                page.click("#listTitle li.print a")
+            pop = pop_info.value
+            pop.wait_for_load_state()
+            pop.wait_for_selector("table tbody tr", state="attached")
+            rows = pop.eval_on_selector_all(
+                "table tbody tr", "trs => trs.map(tr => Array.from(tr.cells).map(td => td.innerText.trim()))")
+            pop.emulate_media(media="print")
+            pop.pdf(path=str(pdf_path), format="A4", print_background=True,
+                    display_header_footer=header_footer, header_template=HEADER, footer_template=FOOTER,
+                    margin={"top": "12mm", "bottom": "12mm", "left": "10mm", "right": "10mm"})
+            return {"total": total, "area": area, "rows": rows}
+        finally:
+            browser.close()
 
 
 # ---------------- 4. 이름 짓기 ----------------
@@ -330,7 +322,7 @@ def run(args) -> int:
         p = parcel_from_bjd(args.bjd, args.jibun)
     else:
         if not args.address:
-            raise GongsigaError("주소를 넣어 주세요. 예: python3 gongsiga.py \"경기도 하남시 덕풍동 469-8\"")
+            raise GongsigaError("주소를 넣어 주세요. 예: gongsiga.py \"경기도 하남시 덕풍동 469-8\"")
         res = resolve(args.address, args.pick)
         if res["status"] == "need_pick":
             print("주소 후보가 여러 개입니다. --pick 번호를 붙여 다시 실행하세요.")
@@ -344,45 +336,38 @@ def run(args) -> int:
             raise GongsigaError(res["error"])
         p = res["parcel"]
 
-    reg, eub = site_codes(p) if not args.bjd else (p["bjd"][:5], p["bjd"][5:])
-    rows = fetch_prices(reg, eub, p["san"], p["bun"], p["ji"])
-    if args.years:
-        y1, _, y2 = args.years.partition("-")
-        y2 = y2 or y1
-        rows = [r for r in rows if y1 <= str(r.get("base_year", "")).strip() <= y2]
-    if not rows:
-        print(f"조회 결과가 없습니다: 법정동코드 {p['bjd']} {jibun_label(p)}")
-        return 3
-
-    area = rows[0].get("full_addr_name") or rows[0].get("addr") or ""
-    fetched_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-    folder, stem = names(p, area)
+    codes = site_codes(p)
     out_root = Path(args.out or os.environ.get("GONGSIGA_OUT_DIR") or "결과물").expanduser()
-    out_dir = out_root / folder if not args.flat else out_root
-    out_dir.mkdir(parents=True, exist_ok=True)
-    base = out_dir / f"{stem}_개별공시지가_{dt.date.today():%Y%m%d}"
-    pdf = base.with_suffix(".pdf")
-    if pdf.exists() and not args.overwrite:
-        raise GongsigaError(f"같은 이름의 파일이 있습니다: {pdf}  (덮어쓰려면 --overwrite)")
+    tmp_pdf = out_root / f".gongsiga_tmp_{os.getpid()}.pdf"
+    out_root.mkdir(parents=True, exist_ok=True)
+    try:
+        got = print_from_site(codes, p, tmp_pdf, args.show, not args.no_header_footer)
+        if got["total"] == 0:
+            print(f"조회 결과가 없습니다: {got['area'] or p['bjd']} {jibun_label(p)}")
+            return 3
+        folder, stem = names(p, got["area"])
+        out_dir = out_root if args.flat else out_root / folder
+        out_dir.mkdir(parents=True, exist_ok=True)
+        pdf = out_dir / f"{stem}_개별공시지가_{dt.date.today():%Y%m%d}.pdf"
+        if pdf.exists() and not args.overwrite:
+            raise GongsigaError(f"같은 이름의 파일이 있습니다: {pdf}  (덮어쓰려면 --overwrite)")
+        tmp_pdf.replace(pdf)
+    finally:
+        if tmp_pdf.exists():
+            tmp_pdf.unlink()
 
-    html_path = base.with_suffix(".html")
-    html_path.write_text(build_html(rows, area, p, fetched_at), encoding="utf-8")
-    html_to_pdf(html_path, pdf)
-    if not args.keep_html:
-        html_path.unlink()
-    if args.json:
-        base.with_suffix(".json").write_text(json.dumps(
-            {"parcel": p, "area": area, "fetched_at": fetched_at, "source": SEARCH_PAGE, "rows": rows},
-            ensure_ascii=False, indent=2), encoding="utf-8")
-
-    print(f"열람지역: {area}")
+    rows = got["rows"]
+    print(f"열람지역: {got['area']}")
     if p.get("road"):
         print(f"도로명주소: {p['road']}")
     if p.get("note"):
         print(f"참고: {p['note']}")
-    print(f"총 {len(rows)}건")
+    print(f"총 {got['total']}건 (인쇄 창 표 {len(rows)}행)")
+    if len(rows) < got["total"]:
+        print("주의: 사이트 인쇄 창에 일부 행만 나왔습니다. 사이트 화면의 쪽 넘김을 확인하세요.")
     for r in rows[:5]:
-        print(f"  {r.get('base_year')}  {r.get('gakuka_w')} 원/㎡  기준일 {r.get('base_md')}  공시일 {r.get('notice_ymd')}")
+        if len(r) >= 6:
+            print(f"  {r[0]}  {r[3]}  기준일 {r[4]}  공시일 {r[5]}")
     if len(rows) > 5:
         print(f"  … 외 {len(rows) - 5}건")
     print(f"저장: {pdf}")
@@ -390,17 +375,16 @@ def run(args) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="부동산공시가격알리미 개별공시지가 열람 결과를 PDF로 저장")
+    ap = argparse.ArgumentParser(description="부동산공시가격알리미 개별공시지가 [인쇄] 창을 PDF로 저장")
     ap.add_argument("address", nargs="?", help="도로명 또는 지번 주소")
     ap.add_argument("--pick", type=int, help="주소 후보가 여러 개일 때 고를 번호")
     ap.add_argument("--bjd", help="법정동코드 10자리 (주소 검색 없이 조회)")
     ap.add_argument("--jibun", help="--bjd와 함께 쓰는 지번 (예: 469-8, 산12-3)")
-    ap.add_argument("--years", help="연도 범위 (예: 2020-2026, 2026)")
     ap.add_argument("--out", help="저장할 상위 폴더 (기본: 환경변수 GONGSIGA_OUT_DIR 또는 ./결과물)")
     ap.add_argument("--flat", action="store_true", help="필지별 하위 폴더를 만들지 않음")
-    ap.add_argument("--json", action="store_true", help="조회 원자료 JSON도 저장")
-    ap.add_argument("--keep-html", action="store_true", help="PDF를 만든 HTML도 남김")
     ap.add_argument("--overwrite", action="store_true", help="같은 이름 파일이 있으면 덮어씀")
+    ap.add_argument("--no-header-footer", action="store_true", help="인쇄 머리글(날짜·제목)·쪽 번호를 넣지 않음")
+    ap.add_argument("--show", action="store_true", help="브라우저 창을 띄워서 진행 (확인용)")
     args = ap.parse_args(argv)
     try:
         return run(args)
